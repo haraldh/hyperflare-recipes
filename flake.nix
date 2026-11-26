@@ -33,8 +33,34 @@
           libcusolver
         ]);
       };
+      # cliecy's DeepSeek V4.1 EXL3 runtime overlay at 4d8987a3: the source of the
+      # xmoe kernels (tools/build_xmoe.py) and of the vLLM EXL3 plugin that the
+      # sharding tests compare against.
+      dsv41-exl3-overlay = pkgs.stdenvNoCC.mkDerivation {
+        pname = "dsv41-exl3-overlay";
+        version = "0-unstable-2026-10-18";
+        src = pkgs.fetchurl {
+          url = "https://huggingface.co/cliecy/DeepSeek-V4.1-Flash-1017-EXL3-3bpw-2xRTXPRO6000/resolve/4d8987a359ac7acd1ab3c1c97a898e5ae3db5d05/runtime/dsv41-exl3-overlay.tar.zst";
+          # = runtime/SHA256SUMS in that repo
+          hash = "sha256-/ciTAEPQoddAafCpghRk+Yf303sW/MAO/dqP3Wqx7vY=";
+        };
+        nativeBuildInputs = [ pkgs.zstd ];
+        unpackPhase = ''
+          mkdir overlay
+          zstd -dc "$src" | tar -x -C overlay --no-same-owner
+        '';
+        dontConfigure = true;
+        dontBuild = true;
+        dontFixup = true;
+        installPhase = ''
+          mkdir -p "$out"
+          cp -r overlay/rootfs overlay/recipe "$out"/
+        '';
+      };
     in
     {
+      packages.${system}.dsv41-exl3-overlay = dsv41-exl3-overlay;
+
       devShells.${system}.default = pkgs.mkShell {
         packages = with pkgs; [
           uv
@@ -55,6 +81,8 @@
           cudaToolkit
         ];
         CUDA_HOME = "${cudaToolkit}";
+        # tools/build_xmoe.py --overlay and the vLLM EXL3 comparison tests.
+        FLARE_EXL3_OVERLAY = "${dsv41-exl3-overlay}";
         # turbojpeg-sys's vendored libjpeg-turbo build fails under this CMake;
         # link the packaged library instead.
         TURBOJPEG_SOURCE = "explicit";
