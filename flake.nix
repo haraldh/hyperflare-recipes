@@ -16,8 +16,12 @@
       cuda = pkgs.cudaPackages_13_2;
       cudaToolkit = pkgs.symlinkJoin {
         name = "cuda-toolkit-13.2";
-        paths = with cuda; [
+        # Redistributable CUDA packages split headers, libraries and tools
+        # into separate outputs; the join needs all but the static archives.
+        paths = pkgs.lib.concatMap (p: map (o: p.${o}) (pkgs.lib.remove "static" p.outputs)) (with cuda; [
           cuda_nvcc
+          cuda_crt
+          libnvvm
           cuda_cudart
           cccl
           cuda_cuobjdump
@@ -27,7 +31,7 @@
           libcurand
           libcusparse
           libcusolver
-        ];
+        ]);
       };
     in
     {
