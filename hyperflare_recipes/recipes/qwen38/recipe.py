@@ -25,7 +25,7 @@ def _costs(state_row_bytes, page_layer_bytes, graph_bytes, *, speculating):
 
 
 def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_graphs=False, core_storage=None,
-            ranks=None):
+            ranks=None, rope_yarn_factor=None):
     """Prepare the plan's catalog and speculation settings on process-local GPUs 0 through N-1.
 
     With `ranks`, rank zero's multi-host rendezvous, each rank uses its own host's GPU 0.
@@ -63,7 +63,7 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         context=plan.recipe.context, prefill_chunk_size=plan.prefill_chunk, mixed_prefill=plan.mixed_prefill,
         snapshot_budget_bytes=plan.snapshots * plan.costs.state_row_bytes,
         headroom_bytes=plan.headroom_bytes + plan.reserve_bytes, kernel_cache=kernel_cache,
-        mtp=speculation is not None, **drafting)
+        mtp=speculation is not None, rope_yarn_factor=rope_yarn_factor, **drafting)
     if plan.world_size == 1:
         storage = {} if core_storage is None else {"core_storage": core_storage}
         return prepare_model(snapshot, config, progress=progress, compile_decoder=compile_forwards,

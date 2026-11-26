@@ -104,6 +104,9 @@ class PreparationConfig(BasePreparationConfig):
     # on an auxiliary stream; without overlap every branch runs serially on the main stream.
     stream_overlap: bool = True
     shard_hyperconnections: bool = False
+    # YaRN RoPE scaling over the checkpoint's 262,144-position window; it extends the
+    # admissible context to factor x 262,144.
+    rope_yarn_factor: float | None = None
 
     def __post_init__(self):
         if self.mtp_only and (not self.mtp
@@ -149,8 +152,12 @@ class PreparationConfig(BasePreparationConfig):
         for name in ("device", "context", "prefill_chunk_size", "snapshot_budget_bytes", "headroom_bytes"):
             if type(getattr(self, name)) is not int:
                 raise TypeError(f"{name} must be an integer")
-        if self.device < 0 or not 64 <= self.context <= 262144 or self.context % 64:
-            raise ValueError("device must be nonnegative and context must be 64-aligned in [64,262144]")
+        if self.rope_yarn_factor is not None and (
+                type(self.rope_yarn_factor) is not float or not 1.0 < self.rope_yarn_factor <= 4.0):
+            raise ValueError("YaRN factor must be a float in (1, 4]")
+        window = int(262144 * (self.rope_yarn_factor or 1.0))
+        if self.device < 0 or not 64 <= self.context <= window or self.context % 64:
+            raise ValueError(f"device must be nonnegative and context must be 64-aligned in [64,{window}]")
         if not 64 <= self.prefill_chunk_size <= self.context or self.prefill_chunk_size % 64:
             raise ValueError("prefill chunk size must be 64-aligned in [64,context]")
         if self.pages is not None and (type(self.pages) is not int or self.pages <= 0):
@@ -448,7 +455,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                 world_size=shard.world_size,
                 hyperconnection_lowrank=320 // shard.world_size if config.shard_hyperconnections else 320)
             workspaces = ScratchArena(device, overlap=config.stream_overlap)
-            rotary = RotaryTables.allocate(weights.tree.config.text_config, config.context, device)
+            rotary = RotaryTables.allocate(weights.tree.config.text_config, config.context, device,
+                                           yarn_factor=config.rope_yarn_factor)
             cache = {index: QSAState.allocate(pages=1, slots=slots + 1, device=device, draft_tokens=speculative_tokens, kv_heads=max(1, 2 // shard.world_size))
                      for index in (*range(3, 48, 4), *((48,) if has_mtp else ()))}
             page_bytes = sum(sum(getattr(value, name).nbytes for name in

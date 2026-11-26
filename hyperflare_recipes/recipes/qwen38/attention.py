@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import math
+
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import partial
@@ -33,6 +35,18 @@ from ignition.preparation.persistent import persistent_copy, persistent_empty, p
 _SPARSE_ATTENTION_MIN_ROWS = 512
 
 
+def _yarn(wavelengths: torch.Tensor, base: float, factor: float, original: int) -> tuple[torch.Tensor, float]:
+    """Blend interpolated and original frequencies over YaRN's correction range for 64 rotary dims."""
+    def boundary(rotations):
+        return 64 * math.log(original / (rotations * 2 * math.pi)) / (2 * math.log(base))
+
+    low, high = max(math.floor(boundary(32)), 0), min(math.ceil(boundary(1)), 63)
+    if low == high:
+        high += 0.001
+    keep = 1 - ((torch.arange(32, dtype=torch.float32) - low) / (high - low)).clamp(0, 1)
+    return 1.0 / (factor * wavelengths) * (1 - keep) + 1.0 / wavelengths * keep, 0.1 * math.log(factor) + 1.0
+
+
 @dataclass(frozen=True)
 class RotaryTables:
     cos: torch.Tensor
@@ -40,7 +54,14 @@ class RotaryTables:
     axes: torch.Tensor
 
     @classmethod
-    def allocate(cls, config, capacity: int, device: torch.device) -> RotaryTables:
+    def allocate(cls, config, capacity: int, device: torch.device, *,
+                 yarn_factor: float | None = None) -> RotaryTables:
+        """Tabulate cos/sin for `capacity` positions.
+
+        With `yarn_factor`, the frequencies and attention scale follow YaRN with the
+        checkpoint's `max_position_embeddings` as the original window and the
+        Transformers defaults beta_fast=32, beta_slow=1 and a truncated correction range.
+        """
         if capacity <= 0:
             raise ValueError("rotary position capacity must be positive")
         rope = config.rope_parameters
@@ -48,8 +69,12 @@ class RotaryTables:
                 or tuple(rope["mrope_section"]) != (11, 11, 10)
                 or rope["rope_theta"] != 10000000):
             raise ValueError("Qwen rotary geometry differs from the checkpoint contract")
-        inverse = (1.0 / (rope["rope_theta"] ** (torch.arange(0, 64, 2, dtype=torch.float32) / 64))).to(device)
-        frequency = torch.arange(capacity, device=device, dtype=torch.float32)[:, None] * inverse
+        base = rope["rope_theta"]
+        wavelengths = base ** (torch.arange(0, 64, 2, dtype=torch.float32) / 64)
+        inverse, scale = 1.0 / wavelengths, 1.0
+        if yarn_factor is not None:
+            inverse, scale = _yarn(wavelengths, base, yarn_factor, config.max_position_embeddings)
+        frequency = torch.arange(capacity, device=device, dtype=torch.float32)[:, None] * inverse.to(device)
         axes = persistent_zeros((32,), dtype=torch.int64, device=device)
         axes[1:33:3] = 1
         axes[2:30:3] = 2
@@ -57,6 +82,9 @@ class RotaryTables:
         sin = persistent_empty(frequency.shape, dtype=torch.float32, device=device)
         torch.cos(frequency, out=cos)
         torch.sin(frequency, out=sin)
+        if scale != 1.0:
+            cos.mul_(scale)
+            sin.mul_(scale)
         return cls(cos, sin, axes)
 
     def gather(self, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

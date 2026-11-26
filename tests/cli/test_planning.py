@@ -1015,7 +1015,7 @@ def test_every_recipe_inherits_base_config_and_forwards_shared_plan_fields(monke
     from ignition.preparation.bootstrap import BasePreparationConfig
 
     bootstrap_name = {"kimi31": "kimi3", "inkling2_mini": "inkling2",
-                      "deepseek41_exl3": "deepseek41"}.get(recipe.name, recipe.name)
+                      "deepseek41_exl3": "deepseek41", "qwen38_yarn": "qwen38"}.get(recipe.name, recipe.name)
     bootstrap = import_module(f"hyperflare_recipes.recipes.{bootstrap_name}.bootstrap")
     assert issubclass(bootstrap.PreparationConfig, BasePreparationConfig)
 
