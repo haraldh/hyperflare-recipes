@@ -24,7 +24,9 @@ def prepare(snapshot, plan, *, kernel_cache, **options):
                                     "exl3_kernel_cache": None if kernel_cache is None else Path(kernel_cache)})
 
 
-# Per-capacity costs are the TP3 declaration's until a TP2 export measures them.
+# Per-capacity planning costs are the TP3 declaration's. The TP2 export on two RTX PRO 6000 boards
+# (core gb202-tp2-202611261411) maps 83,700 and 83,560 MiB per rank, with 29,327 MiB of mapped host
+# experts per rank; serving sizes KV pages from the remaining memory at load.
 _COSTS = RankCosts(3_043_840, 113_920, 8 << 30)
 
 RECIPE = replace(
