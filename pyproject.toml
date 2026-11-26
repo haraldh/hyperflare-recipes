@@ -25,12 +25,19 @@ name = "pytorch-cu132"
 url = "https://download.pytorch.org/whl/cu132"
 explicit = true
 
+[tool.uv]
+# Local: the core checkout (d0adb958) passes `joint` to b12x's PCIe all-reduce, which FlashInfer
+# removed after c3ab1d04; ignition's own source pin would select FlashInfer main.
+override-dependencies = [
+    "flashinfer-python[b12x]",
+]
+
 [tool.uv.sources]
 torch = { index = "pytorch-cu132" }
 torchvision = { index = "pytorch-cu132" }
 ignition = { path = "../hyperflare-inference", editable = true }
 flare-heliopause = { path = "../hyperflare-inference/heliopause" }
-flashinfer-python = { git = "https://github.com/local-inference-lab/flashinfer.git", branch = "main" }
+flashinfer-python = { git = "https://github.com/local-inference-lab/flashinfer.git", rev = "c3ab1d046a45431338e8ca9f11f549878e82d514" }
 
 [tool.setuptools.packages.find]
 include = ["hyperflare_recipes*"]
