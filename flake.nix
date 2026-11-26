@@ -63,6 +63,8 @@
         # uv builds against the interpreter from this shell.
         UV_PYTHON = "${pkgs.python312}/bin/python3";
         UV_PYTHON_DOWNLOADS = "never";
+        # Triton finds libcuda through /sbin/ldconfig, which NixOS lacks.
+        TRITON_LIBCUDA_PATH = "/run/opengl-driver/lib";
         shellHook = ''
           # Prebuilt wheels (torch, flashinfer) and libcuda need the driver
           # libraries and a glibc-compatible loader path on NixOS.
