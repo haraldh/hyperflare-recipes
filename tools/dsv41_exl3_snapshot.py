@@ -20,11 +20,12 @@ from pathlib import Path
 INDEX = "model.safetensors.index.json"
 
 
-def _header_names(path: Path) -> set[str]:
+def _header_sizes(path: Path) -> dict[str, int]:
     with path.open("rb") as file:
         (size,) = struct.unpack("<Q", file.read(8))
         header = json.loads(file.read(size))
-    return {name for name in header if name != "__metadata__"}
+    return {name: entry["data_offsets"][1] - entry["data_offsets"][0]
+            for name, entry in header.items() if name != "__metadata__"}
 
 
 def _link_tree(source: Path, output: Path):
@@ -50,13 +51,15 @@ def build_snapshot(pack: Path, engram: Path, output: Path) -> Path:
     for file in sorted(set(engram_map.values())):
         os.link(engram / file, output / f"engram-{file}")
     weight_map.update((name, f"engram-{file}") for name, file in engram_map.items())
-    contents = {}
+    contents, total = {}, 0
     for name, file in weight_map.items():
         if file not in contents:
-            contents[file] = _header_names(output / file)
+            contents[file] = _header_sizes(output / file)
         if name not in contents[file]:
             raise ValueError(f"{name} is indexed to {file}, whose header does not contain it")
-    (output / INDEX).write_text(json.dumps({"metadata": {}, "weight_map": dict(sorted(weight_map.items()))}, indent=1))
+        total += contents[file][name]
+    (output / INDEX).write_text(json.dumps({"metadata": {"total_size": total},
+                                            "weight_map": dict(sorted(weight_map.items()))}, indent=1))
     return output
 
 

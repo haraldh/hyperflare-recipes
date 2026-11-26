@@ -50,6 +50,7 @@
           protobuf
           libjpeg_turbo
           openssl
+          liburing
           ninja
           cudaToolkit
         ];
@@ -69,6 +70,8 @@
           # Prebuilt wheels (torch, flashinfer) and libcuda need the driver
           # libraries and a glibc-compatible loader path on NixOS.
           export LD_LIBRARY_PATH=/run/opengl-driver/lib:${pkgs.stdenv.cc.cc.lib}/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+          # b12x compiles its native loader at runtime and links -lcuda.
+          export LIBRARY_PATH=/run/opengl-driver/lib''${LIBRARY_PATH:+:$LIBRARY_PATH}
         '';
       };
     };

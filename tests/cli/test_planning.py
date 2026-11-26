@@ -416,7 +416,8 @@ def test_cli_plan_resolves_recipe_configuration_and_flag_defaults(tmp_path, mode
         expected = ((4, 4096, 6) if model.recipe.name == "gemma4" else
                     (4, 4096, 32) if model.recipe.name == "muse_spark" else
                     (8, 8192, 64) if model.recipe.name == "inkling2_mini" else
-                    (8, 4096, 128) if model.recipe.name == "inkling2" else (32, 4096, 128))
+                    (8, 4096, 128) if model.recipe.name == "inkling2" else
+                    (4, 4096, 24) if model.recipe.name == "deepseek41_exl3" else (32, 4096, 128))
     args = _parser().parse_args(["export", model.checkpoint.alias, *flags])
     selected = preparation.speculation(args, model, configuration)
     concurrency = configuration.max_concurrency(model.checkpoint.alias, model.recipe.concurrency,
@@ -1013,7 +1014,8 @@ def test_every_recipe_inherits_base_config_and_forwards_shared_plan_fields(monke
     from importlib import import_module
     from ignition.preparation.bootstrap import BasePreparationConfig
 
-    bootstrap_name = {"kimi31": "kimi3", "inkling2_mini": "inkling2"}.get(recipe.name, recipe.name)
+    bootstrap_name = {"kimi31": "kimi3", "inkling2_mini": "inkling2",
+                      "deepseek41_exl3": "deepseek41"}.get(recipe.name, recipe.name)
     bootstrap = import_module(f"hyperflare_recipes.recipes.{bootstrap_name}.bootstrap")
     assert issubclass(bootstrap.PreparationConfig, BasePreparationConfig)
 

@@ -44,7 +44,10 @@ def inputs(tmp_path):
 def test_snapshot_takes_engram_shards_from_official(inputs):
     pack, engram, output = inputs
     _tool().build_snapshot(pack, engram, output)
-    weight_map = json.loads((output / "model.safetensors.index.json").read_text())["weight_map"]
+    index = json.loads((output / "model.safetensors.index.json").read_text())
+    weight_map = index["weight_map"]
+    # trellis int16[4] + official q_weight f32[2] + embed u8[8] + norm f32[3]
+    assert index["metadata"]["total_size"] == 8 + 8 + 8 + 12
     assert weight_map["layers.0.engram.embed.weight"] == "engram-b"
     assert weight_map["layers.0.engram.q_weight"] == "engram-b"
     assert weight_map["norm.weight"] == "b"

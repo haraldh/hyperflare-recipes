@@ -29,6 +29,7 @@ HOST_SMS_DECODE, HOST_SMS_PREFILL, HOST_GROUP_WIDTH, DECODE_ROWS = 32, 64, 16, 6
 
 _XMOE = None
 _SIDE_STREAMS: dict[int, torch.cuda.Stream] = {}
+_WORKSPACES: dict[int, "Exl3Workspace"] = {}
 
 
 @dataclass(frozen=True)
@@ -49,7 +50,17 @@ class Exl3Workspace:
         groups = int(xmoe.exl3_moe_max_concurrency(index))
         state = [allocate((groups, TEMP_ROWS, hidden), dtype=torch.float16, device=device) for _ in range(2)]
         inner = [allocate((groups, TEMP_ROWS, intermediate), dtype=torch.float16, device=device) for _ in range(2)]
-        return cls(*state, *inner, torch.cuda.get_device_properties(index).multi_processor_count)
+        workspace = cls(*state, *inner, torch.cuda.get_device_properties(index).multi_processor_count)
+        _WORKSPACES[index] = workspace
+        return workspace
+
+    @staticmethod
+    def current(device: torch.device) -> "Exl3Workspace":
+        """The workspace weight loading allocated for this device."""
+        index = device.index if device.index is not None else torch.cuda.current_device()
+        if index not in _WORKSPACES:
+            raise RuntimeError(f"no EXL3 workspace was allocated for cuda:{index}")
+        return _WORKSPACES[index]
 
     def temps(self, groups: slice) -> list[torch.Tensor]:
         return [t[groups] for t in (self.state_gate, self.state_up, self.intermediate_gate, self.intermediate_up)]

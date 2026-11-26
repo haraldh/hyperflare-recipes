@@ -53,6 +53,8 @@ class ModelConfig:
     text: dict
     quantization: dict
     vision: dict | None = None
+    # EXL3 trellis routed backbone experts ({"bits", "codebook"}), or None for native MXFP4 experts.
+    exl3: dict | None = None
 
     @classmethod
     def load(cls, snapshot):
@@ -64,6 +66,19 @@ class ModelConfig:
                 or config.get("architectures") != ["DeepseekV41ForCausalLM"]):
             raise ValueError("DeepSeek V4.1 requires DeepseekV41ForCausalLM")
         text, quant = config["text_config"], config["quantization_config"]
+        exl3 = None
+        if quant.get("quant_method") == "exl3":
+            # EXL3 packs requantize only the routed backbone experts; every other tensor keeps the
+            # official block-32 FP8 / MXFP4 encoding recorded in non_routed_quantization.
+            if (quant.get("bits") != 3 or quant.get("codebook") != "mul1" or quant.get("mtp_experts") != "source"
+                    or quant.get("mtp_experts_start_layer") != text.get("num_hidden_layers")
+                    or set(quant.get("layer_bits", {}).values()) != {3}):
+                raise ValueError("DeepSeek V4.1 EXL3 requires 3-bit MUL1 backbone experts and source draft experts")
+            exl3 = {"bits": 3, "codebook": "mul1"}
+            quant = dict(quant.get("non_routed_quantization", {}))
+            if quant.pop("quant_method", None) != "deepseek_v4_fp8" or quant.pop("fmt", None) != "e4m3":
+                raise ValueError("DeepSeek V4.1 requires block-32 FP8 weights and native MXFP4 experts")
+            quant["quant_method"] = "fp8"
         for name, value in {
             "hidden_size": 5120, "num_hidden_layers": 40, "num_attention_heads": 64,
             "num_key_value_heads": 1, "head_dim": 512, "qk_rope_head_dim": 64,
@@ -91,7 +106,7 @@ class ModelConfig:
                     raise ValueError(f"unsupported DeepSeek V4.1 vision {key}: {vision.get(key)}")
             if config.get("image_token_id") != 129264:
                 raise ValueError("DeepSeek V4.1 image placeholder requires token 129264")
-        result = cls(text, quant, vision)
+        result = cls(text, quant, vision, exl3)
         ratios = text["compress_ratios"]
         if len(ratios) < result.layers or any(r not in (0, 1, 2) for r in ratios):
             raise ValueError("unsupported DeepSeek compression schedule")

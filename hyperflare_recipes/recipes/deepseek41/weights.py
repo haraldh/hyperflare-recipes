@@ -12,7 +12,7 @@ from hyperflare_recipes.components.weights import MLPWeights
 from hyperflare_recipes.components.block_fp8_weights import BlockFP8WeightLoader
 from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
 from hyperflare_recipes.components.markov_sampling import fp8_markov_head
-from ignition.preparation.persistent import persistent_copy, allocated_tensor_bytes
+from ignition.preparation.persistent import persistent_copy, persistent_empty, allocated_tensor_bytes
 
 from .config import ModelConfig
 from ignition.preparation.rebuild_manifest import weight_container
@@ -82,12 +82,13 @@ class ModelWeights:
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, dspark=False, confidence=False,
              expert_scale_compression=None, draft_head_quantization=None, markov_head_quantization=None,
-             vocabulary_parallel_sampling=False, engram_full_projection=None):
+             vocabulary_parallel_sampling=False, engram_full_projection=None, exl3_host=None, host_allocate=None):
         config = ModelConfig.load(manifest.metadata_path)
         before = allocated_tensor_bytes(device)
         with DeepSeekWeightLoader(manifest, device, shard=shard, progress=progress, dspark=dspark,
                                  expert_scale_compression=expert_scale_compression,
-                                 engram_full_projection=engram_full_projection) as loader:
+                                 engram_full_projection=engram_full_projection,
+                                 exl3_host=exl3_host, host_allocate=host_allocate) as loader:
             embedding, norm = loader.load_tensors(("embed.weight", "norm.weight"))
             head = loader.load_padded_tensor("head.weight", rows=shard.padded_partition(129280, alignment=64))
             layers = tuple(loader.load_layer(i) for i in range(config.layers))
@@ -112,7 +113,7 @@ class ModelWeights:
 
 class DeepSeekWeightLoader(BlockFP8WeightLoader):
     def __init__(self, manifest, device, *, shard, progress=None, prefixes=None, dspark=False,
-                 expert_scale_compression=None, engram_full_projection=None):
+                 expert_scale_compression=None, engram_full_projection=None, exl3_host=None, host_allocate=None):
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("DeepSeek V4.1 expert scale compression must be None or 'csf'")
         self.dspark = dspark
@@ -125,6 +126,48 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         self.config = ModelConfig.load(manifest.metadata_path)
         self.shard = shard
         self._expert_scale_scratch = {}
+        if self.config.exl3 is None and (exl3_host is not None or host_allocate is not None):
+            raise ValueError("a host-expert plan applies only to EXL3 checkpoints")
+        self.exl3_host, self.host_allocate = exl3_host, host_allocate
+
+    def load_exl3_experts(self, layer, host, *, host_allocate):
+        """Load one backbone layer's EXL3 experts; `host_allocate(nbytes)` returns a mapped-host CUDA view."""
+        from hyperflare_recipes.components.exl3.weights import load_exl3_experts
+
+        sources = self._sources
+
+        class Sources:
+            source = staticmethod(sources.__getitem__)
+            has = staticmethod(sources.__contains__)
+
+        # b12x transfers only into device allocations: host experts land in a device staging
+        # buffer at their final offsets and move to mapped host memory in one copy per layer.
+        staged = []
+
+        def allocate_host(nbytes):
+            host_bytes = host_allocate(nbytes)
+            staged.append((host_bytes, torch.empty(nbytes, dtype=torch.uint8, device=self.device)))
+            return host_bytes
+
+        def copy(destination, source):
+            address = destination.data_ptr()
+            for host_bytes, staging in staged:
+                offset = address - host_bytes.data_ptr()
+                if 0 <= offset < host_bytes.nbytes:
+                    destination = staging[offset:offset + destination.nbytes].view(
+                        destination.dtype).view(destination.shape)
+                    break
+            self._copy(destination, source)
+
+        experts = load_exl3_experts(Sources, layer, rank=self.shard.rank, world=self.shard.world_size,
+            experts=self.config.text["n_routed_experts"], host=host,
+            device_allocate=lambda nbytes: persistent_empty((nbytes,), dtype=torch.uint8, device=self.device),
+            host_allocate=allocate_host, copy=copy)
+        self._session.flush()
+        for host_bytes, staging in staged:
+            host_bytes.copy_(staging)
+        torch.cuda.synchronize(self.device)
+        return experts
 
     def load_experts(self, prefixes, interval):
         text = self.config.text
@@ -171,9 +214,14 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             result["index_weights"] = self.load_tensor(attn + ".indexer.weights_proj.weight")
         ffn = prefix + ".ffn"
         interval = shard.partition(text["moe_intermediate_size"], alignment=32)
-        experts = self.load_experts(
-            [f"{ffn}.experts.{i}" for i in range(self.config.draft.experts if draft else text["n_routed_experts"])],
-            interval)
+        if self.config.exl3 is not None and not draft:
+            if self.exl3_host is None or self.host_allocate is None:
+                raise ValueError("EXL3 checkpoints require a host-expert plan and a mapped-host allocator")
+            experts = self.load_exl3_experts(layer, self.exl3_host[layer], host_allocate=self.host_allocate)
+        else:
+            experts = self.load_experts(
+                [f"{ffn}.experts.{i}" for i in range(self.config.draft.experts if draft else text["n_routed_experts"])],
+                interval)
         shared = MLPWeights(self.load_linear_group((ffn + ".shared_experts.w1", ffn + ".shared_experts.w3"),
             row_ranges=(interval, interval)), self.load_linear(ffn + ".shared_experts.w2", columns=interval))
         routed = ExpertWeights(self.load_tensor(ffn + ".gate.weight"),

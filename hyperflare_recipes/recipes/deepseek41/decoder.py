@@ -22,6 +22,7 @@ from hyperflare_recipes.components.mhc import MHCWeights, MHCScratch, PreparedMH
 from hyperflare_recipes.components.mhc_overlap import SplitLaggedMHC
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
 from hyperflare_recipes.components.moe import RouteRecord, RouterScratch, PreparedRouter, PreparedRoutedExperts
+from hyperflare_recipes.components.exl3.weights import Exl3Experts
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from ignition.preparation.examples import declaration_tensor
@@ -33,6 +34,17 @@ from .attention import AttentionIndices, AttentionScratch, PreparedAttention, Pr
 from .decoder_prefill import PreparedDecoderSuffix
 from .engram import EngramScratch, PreparedEngram, PreparedTableRequests
 
+
+
+def _routed_experts(source, experts, ids, weights, output, *, session, name, workspace, router_plan, swiglu_limit):
+    """Routed experts for native MXFP4 or EXL3 checkpoint experts."""
+    if isinstance(experts, Exl3Experts):
+        from hyperflare_recipes.components.exl3.moe import Exl3Workspace, PreparedExl3RoutedExperts
+
+        return PreparedExl3RoutedExperts(experts, workspace=Exl3Workspace.current(source.device),
+                                         act_limit=swiglu_limit, name=name)
+    return PreparedRoutedExperts(source, experts, ids, weights, output, session=session, name=name,
+                                 workspace=workspace, router_plan=router_plan)
 
 @dataclass(frozen=True)
 class Scratch:
@@ -624,9 +636,9 @@ class PreparedLayer:
                 routed_scaling_factor=text["routed_scaling_factor"], correction_bias=weights.experts.correction,
                 image_correction_bias=weights.experts.vision_correction if self.image_mask is not None else None,
                 image_mask=None if self.image_mask is None else self.image_mask[:h])
-            self.experts = PreparedRoutedExperts(ffn_hc_scratch.normalized, weights.experts.experts,
+            self.experts = _routed_experts(ffn_hc_scratch.normalized, weights.experts.experts,
                 router_scratch.ids, router_scratch.weights, s.routed[:h], session=session, name=name + ".experts",
-                workspace=workspace, router_plan=self.router.plan)
+                workspace=workspace, router_plan=self.router.plan, swiglu_limit=text["swiglu_limit"])
             shared_scratch = s.shared.rows(h)
             self.shared = PreparedMLP(ffn_hc_scratch.normalized, weights.experts.shared, shared_scratch.gate_up,
                 shared_scratch.intermediate, shared_scratch.output, session=session, name=name + ".shared",
@@ -677,14 +689,15 @@ class PreparedLayer:
                 routed_scaling_factor=text["routed_scaling_factor"], correction_bias=weights.experts.correction,
                 image_correction_bias=weights.experts.vision_correction if self.image_mask is not None else None,
                 image_mask=self.image_mask)
-            self.experts = PreparedRoutedExperts(s.ffn_hc.normalized, weights.experts.experts, s.router.ids,
+            self.experts = _routed_experts(s.ffn_hc.normalized, weights.experts.experts, s.router.ids,
                 s.router.weights, s.routed, session=session, name=name + ".experts", workspace=workspace,
-                router_plan=self.router.plan)
+                router_plan=self.router.plan, swiglu_limit=text["swiglu_limit"])
             if self.split_mhc:
                 self.ffn_hc = SplitLaggedMHC(
                     (s.attention_output, s.attention_hc.residual, s.attention_hc.post, s.attention_hc.comb),
                     _mhc_weights(weights, "ffn", "ffn_norm"),
-                    session=session, workspace=workspace, experts=self.experts, **options)
+                    session=session, workspace=workspace,
+                    experts=None if isinstance(weights.experts.experts, Exl3Experts) else self.experts, **options)
             else:
                 self.ffn_hc = PreparedMHC((s.attention_output, s.attention_hc.residual, s.attention_hc.post, s.attention_hc.comb),
                     _mhc_weights(weights, "ffn", "ffn_norm"), s.ffn_hc, session=session, name=name + ".ffn_hc", workspace=workspace,
@@ -693,7 +706,10 @@ class PreparedLayer:
                 s.shared.intermediate, s.shared.output, session=session, name=name + ".shared", workspace=workspace,
                 swiglu_limit=text["swiglu_limit"], round_silu=False, activation_mode="auto")
             self.concurrent_shared = None
-            if mode in ("decode", "verify", "draft") and s.ffn_hc.normalized.shape[0] <= 128 and workspace.overlap:
+            # xmoe's grids spin on group barriers that need every block resident; EXL3 layers do not
+            # share SMs with a concurrent shared expert.
+            if (mode in ("decode", "verify", "draft") and s.ffn_hc.normalized.shape[0] <= 128 and workspace.overlap
+                    and not isinstance(weights.experts.experts, Exl3Experts)):
                 self.concurrent_shared = ConcurrentSharedExpert(self.shared,
                     parallel_plans=(self.router_projection.plan, self.router.plan, self.experts.plan),
                     session=session, workspace=workspace,

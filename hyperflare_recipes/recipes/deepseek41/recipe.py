@@ -10,7 +10,7 @@ from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, Sampl
 
 
 def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_graphs=False,
-            core_storage=None, ranks=None):
+            core_storage=None, ranks=None, exl3=None):
     from ignition.preparation.rank_group import prepare_group
     from .bootstrap import PreparationConfig, prepare_rank
 
@@ -39,7 +39,7 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         dspark=speculation is not None,
         stream_overlap=plan.stream_overlap, expert_scale_compression=plan.expert_scale_compression,
         mla_compute_mode=plan.mla_compute_mode,
-        row_shard_prefill=plan.row_shard_prefill, **drafting)
+        row_shard_prefill=plan.row_shard_prefill, **drafting, **(exl3 or {}))
     return prepare_group(snapshot, config, prepare_rank, progress=progress, core_storage=core_storage,
                          ranks=ranks, checkpoint=plan.checkpoint)
 
