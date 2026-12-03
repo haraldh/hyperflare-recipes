@@ -4,6 +4,9 @@ Each projection is an EXL3 trellis of 16x16 tiles, `[in / 16, out / 16, 16 * bit
 input (`suh`) and output (`svh`) sign vectors for its Hadamard rotations. Tensor parallelism
 splits the expert intermediate dimension: gate and up keep half of their output tiles and
 `svh`, down keeps half of its input tiles and `suh`, as the vLLM EXL3 plugin does.
+
+Experts of one layer may use different bit widths; the three projections of one expert share
+one width, and every expert of a layer uses one codebook (MCG or MUL1).
 """
 
 from dataclasses import dataclass
@@ -50,7 +53,8 @@ class Exl3Experts:
     up: tuple[Exl3Projection, ...]
     down: tuple[Exl3Projection, ...]
     host: frozenset[int]
-    bits: int
+    bits: tuple[int, ...]  # Per expert.
+    codebook: str  # "mcg" or "mul1".
 
     def pointer_tables(self, device) -> dict[str, torch.Tensor]:
         """Per-expert int64 address tables in the order exl3_moe consumes them."""
@@ -85,9 +89,15 @@ def load_exl3_experts(loader, layer: int, *, rank: int, world: int, experts: int
             if p.mcg == p.mul1:
                 raise ValueError(f"{prefix} must carry exactly one EXL3 codebook marker (mcg or mul1)")
             sources[expert, role] = shard_rows(p, rank, world) if role == "down" else shard_columns(p, rank, world)
-    bits = {p.trellis.shape[2] // 16 for p in sources.values()}
-    if len(bits) != 1:
-        raise ValueError(f"layer {layer} mixes EXL3 bit widths {sorted(bits)}")
+    bits = []
+    for expert in range(experts):
+        widths = {sources[expert, role].trellis.shape[2] // 16 for role, _ in _PROJECTIONS}
+        if len(widths) != 1:
+            raise ValueError(f"layer {layer} expert {expert} mixes EXL3 bit widths {sorted(widths)}")
+        bits.append(widths.pop())
+    codebooks = {"mcg" if p.mcg else "mul1" for p in sources.values()}
+    if len(codebooks) != 1:
+        raise ValueError(f"layer {layer} mixes EXL3 codebooks {sorted(codebooks)}")
 
     def size(ids):
         return sum(_aligned(getattr(sources[e, role], field).nbytes)
@@ -110,4 +120,4 @@ def load_exl3_experts(loader, layer: int, *, rank: int, world: int, experts: int
                     cursor += _aligned(view.nbytes)
                 loaded[expert, role] = Exl3Projection(**fields, mcg=source.mcg, mul1=source.mul1)
     return Exl3Experts(*(tuple(loaded[e, role] for e in range(experts)) for role, _ in _PROJECTIONS),
-                       host=frozenset(host), bits=bits.pop())
+                       host=frozenset(host), bits=tuple(bits), codebook=codebooks.pop())

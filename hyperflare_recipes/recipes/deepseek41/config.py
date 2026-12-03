@@ -48,12 +48,41 @@ class DSparkConfig:
         return result
 
 
+# Bit widths of the xmoe kernel variants built per EXL3 codebook (tools/build_xmoe.py).
+_EXL3_BITS = {"mcg": (2, 3), "mul1": (3,)}
+
+
+def _exl3_experts(quant, text):
+    """Codebook and bit widths of an EXL3 pack's routed backbone experts.
+
+    `bits` is the default width; `layer_bits` ("layer" -> K) and `expert_bits` ("layer.expert" -> K)
+    override it per layer or per expert.
+    """
+    layers, experts = text.get("num_hidden_layers"), text.get("n_routed_experts")
+    if quant.get("mtp_experts") != "source" or quant.get("mtp_experts_start_layer") != layers:
+        raise ValueError("DeepSeek V4.1 EXL3 requires source draft experts")
+    codebook = quant.get("codebook")
+    if codebook not in _EXL3_BITS:
+        raise ValueError(f"DeepSeek V4.1 EXL3 codebook {codebook!r} is not one of {sorted(_EXL3_BITS)}")
+    for name, count in (("layer_bits", 1), ("expert_bits", 2)):
+        for key in quant.get(name, {}):
+            parts = key.split(".")
+            if (len(parts) != count or not all(p.isdigit() for p in parts) or int(parts[0]) >= layers
+                    or count == 2 and int(parts[1]) >= experts):
+                raise ValueError(f"DeepSeek V4.1 EXL3 {name} entry {key!r} names no routed backbone expert")
+    bits = {quant.get("bits"), *quant.get("layer_bits", {}).values(), *quant.get("expert_bits", {}).values()}
+    if not bits <= set(_EXL3_BITS[codebook]):
+        raise ValueError(f"DeepSeek V4.1 EXL3 {codebook} experts use bit widths {sorted(bits, key=str)}; "
+                         f"xmoe is built for {list(_EXL3_BITS[codebook])}")
+    return {"bits": tuple(sorted(bits)), "codebook": codebook}
+
+
 @dataclass(frozen=True)
 class ModelConfig:
     text: dict
     quantization: dict
     vision: dict | None = None
-    # EXL3 trellis routed backbone experts ({"bits", "codebook"}), or None for native MXFP4 experts.
+    # EXL3 trellis routed backbone experts ({"bits": widths in use, "codebook"}), or None for native MXFP4 experts.
     exl3: dict | None = None
 
     @classmethod
@@ -70,11 +99,7 @@ class ModelConfig:
         if quant.get("quant_method") == "exl3":
             # EXL3 packs requantize only the routed backbone experts; every other tensor keeps the
             # official block-32 FP8 / MXFP4 encoding recorded in non_routed_quantization.
-            if (quant.get("bits") != 3 or quant.get("codebook") != "mul1" or quant.get("mtp_experts") != "source"
-                    or quant.get("mtp_experts_start_layer") != text.get("num_hidden_layers")
-                    or set(quant.get("layer_bits", {}).values()) != {3}):
-                raise ValueError("DeepSeek V4.1 EXL3 requires 3-bit MUL1 backbone experts and source draft experts")
-            exl3 = {"bits": 3, "codebook": "mul1"}
+            exl3 = _exl3_experts(quant, text)
             quant = dict(quant.get("non_routed_quantization", {}))
             if quant.pop("quant_method", None) != "deepseek_v4_fp8" or quant.pop("fmt", None) != "e4m3":
                 raise ValueError("DeepSeek V4.1 requires block-32 FP8 weights and native MXFP4 experts")

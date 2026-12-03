@@ -19,12 +19,13 @@ ASSET = (Path(__file__).resolve().parents[2]
 HIDDEN, INTERMEDIATE = 5120, 2304
 
 
-def _projection(rows, columns, generator):
-    """An EXL3 projection with the pack's layout: 16x16 tiles of 48 int16 words (3 bits per weight)."""
+def _projection(rows, columns, generator, bits=3, codebook="mul1"):
+    """An EXL3 projection with the pack's layout: 16x16 tiles of 16 * bits int16 words."""
     return Exl3Projection(
-        trellis=torch.randint(-2**15, 2**15, (rows // 16, columns // 16, 48), dtype=torch.int16, generator=generator),
+        trellis=torch.randint(-2**15, 2**15, (rows // 16, columns // 16, 16 * bits), dtype=torch.int16,
+                              generator=generator),
         suh=torch.randn(rows, generator=generator).half(), svh=torch.randn(columns, generator=generator).half(),
-        mcg=False, mul1=True)
+        mcg=codebook == "mcg", mul1=codebook == "mul1")
 
 
 def test_host_plan_reads_blend30():
@@ -72,18 +73,18 @@ def test_shard_matches_vllm_exl3(rank):
 
 
 class _Loader:
-    """Checkpoint sources for two experts of layer 0, read by name."""
+    """Checkpoint sources for the experts of layer 0, read by name; `bits[e]` is expert e's K."""
 
-    def __init__(self):
+    def __init__(self, bits=(3, 3), codebook="mul1"):
         generator = torch.Generator().manual_seed(7)
         self.sources = {}
-        for expert in range(2):
+        for expert, k in enumerate(bits):
             for projection, (rows, columns) in (("w1", (HIDDEN, INTERMEDIATE)), ("w3", (HIDDEN, INTERMEDIATE)),
                                                 ("w2", (INTERMEDIATE, HIDDEN))):
                 prefix = f"layers.0.ffn.experts.{expert}.{projection}"
-                p = _projection(rows, columns, generator)
+                p = _projection(rows, columns, generator, k, codebook)
                 self.sources |= {f"{prefix}.trellis": p.trellis, f"{prefix}.suh": p.suh, f"{prefix}.svh": p.svh,
-                                 f"{prefix}.mul1": torch.tensor(0, dtype=torch.int32)}
+                                 f"{prefix}.{codebook}": torch.tensor(0, dtype=torch.int32)}
 
     def source(self, name):
         return self.sources[name]
@@ -107,7 +108,7 @@ def test_exl3_experts_route_host_ids_to_host_copy():
 
     experts = load_exl3_experts(loader, 0, rank=1, world=2, experts=2, host=frozenset({1}),
                                 device_allocate=storage("device"), host_allocate=storage("host"), copy=copy)
-    assert experts.host == frozenset({1}) and experts.bits == 3
+    assert experts.host == frozenset({1}) and experts.bits == (3, 3) and experts.codebook == "mul1"
     host_bytes, = placed["host"]
     device_bytes, = placed["device"]
     for expert, buffer in ((0, device_bytes), (1, host_bytes)):
@@ -119,3 +120,70 @@ def test_exl3_experts_route_host_ids_to_host_copy():
         assert torch.equal(experts.gate[expert].trellis, loader.sources[prefix + ".w1.trellis"][:, 72:])
         assert torch.equal(experts.down[expert].suh, loader.sources[prefix + ".w2.suh"][1152:])
         assert experts.gate[expert].mul1 and not experts.gate[expert].mcg
+
+
+def _device(nbytes):
+    return torch.empty(nbytes, dtype=torch.uint8)
+
+
+def _copy(destination, source):
+    destination.copy_(source)
+
+
+def test_exl3_experts_keep_mixed_mcg_bit_widths():
+    loader = _Loader(bits=(2, 3, 2), codebook="mcg")
+    experts = load_exl3_experts(loader, 0, rank=0, world=2, experts=3, host=frozenset(),
+                                device_allocate=_device, host_allocate=_device, copy=_copy)
+    assert experts.bits == (2, 3, 2) and experts.codebook == "mcg"
+    assert [experts.down[e].trellis.shape[2] for e in range(3)] == [32, 48, 32]
+    assert experts.gate[1].mcg and not experts.gate[1].mul1
+
+
+def test_exl3_experts_reject_mixed_widths_within_an_expert():
+    loader = _Loader(bits=(2, 2), codebook="mcg")
+    name = "layers.0.ffn.experts.1.w2.trellis"
+    loader.sources[name] = torch.zeros(*loader.sources[name].shape[:2], 48, dtype=torch.int16)
+    with pytest.raises(ValueError, match="expert 1"):
+        load_exl3_experts(loader, 0, rank=0, world=2, experts=2, host=frozenset(),
+                          device_allocate=_device, host_allocate=_device, copy=_copy)
+
+
+def test_exl3_experts_reject_mixed_codebooks():
+    loader = _Loader(bits=(3, 3), codebook="mul1")
+    for projection in ("w1", "w3", "w2"):
+        prefix = f"layers.0.ffn.experts.1.{projection}"
+        loader.sources[prefix + ".mcg"] = loader.sources.pop(prefix + ".mul1")
+    with pytest.raises(ValueError, match="codebook"):
+        load_exl3_experts(loader, 0, rank=0, world=2, experts=2, host=frozenset(),
+                          device_allocate=_device, host_allocate=_device, copy=_copy)
+
+
+def test_launch_groups_split_bit_widths_and_placement():
+    from hyperflare_recipes.components.exl3.moe import launch_groups
+
+    groups = launch_groups((2, 3, 2, 3, 2), frozenset({3, 4}))
+    assert [(g.bits, g.host, g.experts) for g in groups] == [
+        (2, False, (0, 2)), (3, False, (1,)), (2, True, (4,)), (3, True, (3,))]
+    for group in groups:
+        assert group.mask.dtype == torch.bool and group.mask.shape == (6,) and not group.mask[5]
+        assert group.mask.nonzero().flatten().tolist() == list(group.experts)
+    assert [(g.bits, g.host) for g in launch_groups((3, 3), frozenset())] == [(3, False)]
+
+
+def test_prepared_experts_keep_their_storage_alive():
+    """The pointer tables hold raw addresses, so the component must own the expert tensors."""
+    import gc
+    import types
+    import weakref
+
+    from hyperflare_recipes.components.exl3.moe import PreparedExl3RoutedExperts
+
+    experts = load_exl3_experts(_Loader(bits=(2, 3), codebook="mcg"), 0, rank=0, world=2, experts=2,
+                                host=frozenset(), device_allocate=_device, host_allocate=_device, copy=_copy)
+    workspace = types.SimpleNamespace(state_gate=torch.empty(0), multiprocessors=1)
+    prepared = PreparedExl3RoutedExperts(experts, workspace=workspace, act_limit=10.0, name="layers.0.experts")
+    alive = weakref.ref(experts)
+    del experts
+    gc.collect()
+    assert alive() is not None
+    assert prepared.pointers[0].tolist() == [p.trellis.data_ptr() for p in alive().gate]

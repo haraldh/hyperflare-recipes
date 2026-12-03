@@ -215,9 +215,11 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         ffn = prefix + ".ffn"
         interval = shard.partition(text["moe_intermediate_size"], alignment=32)
         if self.config.exl3 is not None and not draft:
-            if self.exl3_host is None or self.host_allocate is None:
-                raise ValueError("EXL3 checkpoints require a host-expert plan and a mapped-host allocator")
-            experts = self.load_exl3_experts(layer, self.exl3_host[layer], host_allocate=self.host_allocate)
+            # Without a host-expert plan every expert stays in device memory.
+            host = frozenset() if self.exl3_host is None else self.exl3_host[layer]
+            if host and self.host_allocate is None:
+                raise ValueError("host-resident EXL3 experts require a mapped-host allocator")
+            experts = self.load_exl3_experts(layer, host, host_allocate=self.host_allocate)
         else:
             experts = self.load_experts(
                 [f"{ffn}.experts.{i}" for i in range(self.config.draft.experts if draft else text["n_routed_experts"])],
