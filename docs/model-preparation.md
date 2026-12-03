@@ -949,6 +949,84 @@ Use a fresh weight export when first enabling this option: the Markov head's
 stored vocabulary partition changes. Qualified: complete-model serving at TP4
 with one concurrent request. Not qualified: higher concurrency.
 
+### EXL3 routed experts at TP2 on two RTX PRO 6000 boards
+
+Two local aliases prepare DeepSeek V4.1 Flash with EXL3 trellis routed backbone
+experts for two 96 GB SM120 boards. Every other tensor keeps the official
+precision, and the Engram tables are always the official FP8 shards 47 and 48
+of `deepseek-ai/DeepSeek-V4.1-Flash-1017@1bae0e10`. The xmoe extension runs the
+EXL3 experts. Build it once per kernel cache from the DeepSeek V4.1 EXL3 overlay
+(the flake's `dsv41-exl3-overlay` package). The build applies
+`tools/xmoe-caller-locks.patch`, so its lock buffers live in prepared storage:
+
+```sh
+.venv/bin/python tools/build_xmoe.py --overlay "$FLARE_EXL3_OVERLAY" --kernel-cache ~/.cache/flare/kernels
+```
+
+Both checkpoints are local directories named by their recipe's `repository`.
+Place the official Engram shards and their index in one directory, here
+`/srv/models/llama-cache/deepseek-v4.1-flash-1017-engram-fp8`:
+
+```sh
+hf download deepseek-ai/DeepSeek-V4.1-Flash-1017 --revision 1bae0e1088993b9b82de08f59de5be5a34e42170 \
+  model-00047-of-00048.safetensors model-00048-of-00048.safetensors model.safetensors.index.json \
+  config.json --local-dir /srv/models/llama-cache/deepseek-v4.1-flash-1017-engram-fp8
+```
+
+`deepseek-v4.1-flash-exl3-mcg` prepares ChiTako's calibrated 2.08 bpw pack:
+MCG codebook K2 experts, with 32 experts per layer at K3. Every routed expert
+fits on the boards. The pack's index names the official Engram shards, which it
+does not ship, and records `total_size` 0, which ignition rejects. Hardlink the
+shards in and record the tensor byte total:
+
+```sh
+D=/srv/models/llama-cache/dsv41-1017-exl3-chitako-2.08
+E=/srv/models/llama-cache/deepseek-v4.1-flash-1017-engram-fp8
+hf download ChiTako/DeepSeek-V4.1-Flash-1017-EXL3-2.0bpw-ja-calibrated \
+  --revision 136f7b0d309c530042420ef9b13d8f01ff1319db --local-dir "$D" \
+  --exclude model-00047-of-00048.safetensors model-00048-of-00048.safetensors
+ln "$E"/model-00047-of-00048.safetensors "$E"/model-00048-of-00048.safetensors "$D"/
+python3 - "$D" <<'EOF'
+import json, sys
+p = f"{sys.argv[1]}/model.safetensors.index.json"
+index = json.load(open(p))
+index["metadata"]["total_size"] = 363750332760
+json.dump(index, open(p, "w"), indent=2)
+EOF
+CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,1 .venv/bin/ignition export deepseek-v4.1-flash-exl3-mcg --gpus 0,1
+```
+
+`deepseek-v4.1-flash-exl3` prepares cliecy's 3 bpw MUL1 pack and keeps the
+4,608 experts that `deepseek41_exl3/assets/plan-blend30-dh.json` lists in
+mapped host memory (57 GiB). `tools/dsv41_exl3_snapshot.py` builds its
+checkpoint from the pack and the Engram directory. Each pack file is hardlinked,
+and every tensor whose name contains `engram` is indexed to the official shards.
+The pack's own shards 47 and 48 hold int4 Engram tables, 51.65 GiB each. The
+snapshot links them in but never reads them:
+
+```sh
+P=/srv/models/llama-cache/dsv41-1017-exl3-disk
+hf download cliecy/DeepSeek-V4.1-Flash-1017-EXL3-3bpw-2xRTXPRO6000 \
+  --revision 4d8987a359ac7acd1ab3c1c97a898e5ae3db5d05 --local-dir "$P"
+.venv/bin/python tools/dsv41_exl3_snapshot.py "$P" \
+  /srv/models/llama-cache/deepseek-v4.1-flash-1017-engram-fp8 /srv/models/llama-cache/dsv41-1017-exl3-flare
+CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,1 .venv/bin/ignition export deepseek-v4.1-flash-exl3 --gpus 0,1
+```
+
+Qualified on one RTX PRO 6000 Workstation and one Max-Q board, under a per-board
+`--memory-limit=84G`:
+
+- The `deepseek-v4.1-flash-exl3-mcg` core loads at TP2, holds 162.5 GiB on the
+  boards and serves completions.
+- `qualify/dsv41_exl3_compare` measured a 204 tok/s single-stream decode median
+  for it, against 112 tok/s for the `deepseek-v4.1-flash-exl3` core.
+
+Not qualified:
+
+- Neither pack is compared with the official weights.
+- `deepseek-v4.1-flash-exl3` has no export with the caller-owned xmoe lock
+  buffers.
+
 ## DeepSeek V4 Flash
 
 DeepSeek V4 Flash uses `local-inference-lab/DeepSeek-V4-Flash-Vision-Exp-lossless-CSF`, including its
