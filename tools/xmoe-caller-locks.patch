@@ -1,0 +1,85 @@
+diff -ru a/bindings.cpp b/bindings.cpp
+--- a/bindings.cpp	2026-12-03 16:59:19.704155891 +0100
++++ b/bindings.cpp	2026-12-03 16:59:40.497948993 +0100
+@@ -8,4 +8,6 @@
+     m.def("xmoe_set_sm_budget", &xmoe_set_sm_budget, "thor: cap the SMs a launch may occupy (0 = all)");
+     m.def("xmoe_set_group_width", &xmoe_set_group_width, "thor: group-kernel SMs per expert when the active count is unknown (0 = 8)");
+     m.def("xmoe_set_force_group", &xmoe_set_force_group, "thor: force the group (non-flat) kernel for subsequent exl3_moe calls");
++    m.def("xmoe_lock_bytes", &xmoe_lock_bytes, "bytes of one caller-owned lock buffer");
++    m.def("xmoe_set_locks", &xmoe_set_locks, "use two caller-owned, zero-initialized lock buffers (addresses) for a device");
+ }
+diff -ru a/quant/exl3_devctx.cu b/quant/exl3_devctx.cu
+--- a/quant/exl3_devctx.cu	2026-12-03 16:59:19.704078958 +0100
++++ b/quant/exl3_devctx.cu	2026-12-03 16:59:59.607352003 +0100
+@@ -62,7 +62,7 @@
+     if (!slot[device])
+     {
+         c10::cuda::CUDAGuard guard(device);
+-        size_t size = (MAX_TILES_C + MAX_BARRIERS * 2 + MOE_SCHED_INTS) * sizeof(int);
++        size_t size = LOCK_BUFFER_BYTES;
+         cudaError_t e = cudaMalloc(&slot[device], size);
+         TORCH_CHECK(e == cudaSuccess, "exl3 lock buffer allocation failed on device ", device, ": ", cudaGetErrorString(e));
+         e = cudaMemset(slot[device], 0, size);
+@@ -96,6 +96,16 @@
+     return DevCtx::instance().get_num_sms(device);
+ }
+ 
++void DevCtx::set_locks(int device, void* locks_buffer, void* locks_alt_buffer)
++{
++    std::lock_guard<std::mutex> lock(mtx);
++    TORCH_CHECK(device >= 0 && device < MAX_DEVICES, "xmoe: device ", device, " out of range");
++    TORCH_CHECK(locks_buffer && locks_alt_buffer && locks_buffer != locks_alt_buffer,
++                "xmoe: lock buffers must be two distinct allocations");
++    locks[device] = locks_buffer;
++    locks_alt[device] = locks_alt_buffer;
++}
++
+ void prepare_ctx(int device)
+ {
+     DevCtx::instance().get_num_sms(device);
+diff -ru a/quant/exl3_devctx.cuh b/quant/exl3_devctx.cuh
+--- a/quant/exl3_devctx.cuh	2026-12-03 16:59:19.703988684 +0100
++++ b/quant/exl3_devctx.cuh	2026-12-03 16:59:32.105906781 +0100
+@@ -14,6 +14,9 @@
+ #define MOE_SCHED_OFFSET (MAX_TILES_C + 2 * MAX_BARRIERS)
+ #define MOE_SCHED_INTS (2 + MOE_MAX_GROUPS)
+ 
++// Bytes of one lock buffer: tile locks, barrier counters and the MoE scheduler state
++#define LOCK_BUFFER_BYTES ((MAX_TILES_C + MAX_BARRIERS * 2 + MOE_SCHED_INTS) * sizeof(int))
++
+ // Workspace size
+ #define WORKSPACE_SIZE (16*1024*1024)
+ 
+@@ -42,6 +45,8 @@
+     void* get_ws(int device);
+     int* get_locks(int device);
+     int* get_locks_alt(int device);
++    // Use caller-owned, zero-initialized LOCK_BUFFER_BYTES buffers instead of allocating them
++    void set_locks(int device, void* locks, void* locks_alt);
+ 
+ private:
+     DevCtx() = default;
+diff -ru a/quant/exl3_moe.cu b/quant/exl3_moe.cu
+--- a/quant/exl3_moe.cu	2026-12-03 16:59:19.704099489 +0100
++++ b/quant/exl3_moe.cu	2026-12-03 16:59:40.497933263 +0100
+@@ -62,6 +62,11 @@
+ void xmoe_set_sm_budget(int v) { xmoe_sm_budget = v; }
+ static int xmoe_group_width = 0;  // group kernel: SMs per expert group when the active count is unknown (0 = MOE_SMS_PER_EXPERT)
+ void xmoe_set_group_width(int v) { xmoe_group_width = v; }
++int64_t xmoe_lock_bytes() { return (int64_t) LOCK_BUFFER_BYTES; }
++void xmoe_set_locks(int device, int64_t locks, int64_t locks_alt)
++{
++    DevCtx::instance().set_locks(device, reinterpret_cast<void*>(locks), reinterpret_cast<void*>(locks_alt));
++}
+ static int xmoe_flat_ok_k[2][4][MAX_DEVICES] = {};  // [cb_idx][K][device] (thor 3f: K=3 MUL1 = cb_idx 1): 0 unknown, 1 ok, -1 unusable (occupancy); K=2,3 built
+ static int xmoe_mt_min_bsz() { static int v = -1; if (v < 0) { const char* e = getenv("XMOE_MT_MIN_BSZ"); v = e ? atoi(e) : 64; } return v; }
+ 
+diff -ru a/quant/exl3_moe.cuh b/quant/exl3_moe.cuh
+--- a/quant/exl3_moe.cuh	2026-12-03 16:59:19.704106419 +0100
++++ b/quant/exl3_moe.cuh	2026-12-03 16:59:40.497900921 +0100
+@@ -50,3 +50,5 @@
+ void xmoe_set_lock_slot(int v);
+ void xmoe_set_sm_budget(int v);
+ void xmoe_set_group_width(int v);
++int64_t xmoe_lock_bytes();
++void xmoe_set_locks(int device, int64_t locks, int64_t locks_alt);

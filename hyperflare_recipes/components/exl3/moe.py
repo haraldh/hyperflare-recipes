@@ -37,12 +37,20 @@ _WORKSPACES: dict[int, "Exl3Workspace"] = {}
 
 @dataclass(frozen=True)
 class Exl3Workspace:
-    """exl3_moe temporaries shared by every layer; captured layers execute serially."""
+    """exl3_moe temporaries shared by every layer; captured layers execute serially.
+
+    It also owns xmoe's two lock buffers (tile locks, barrier counters and scheduler state for
+    the main- and auxiliary-stream launches), zero-initialized and self-resetting. They come
+    from the same allocator as the temporaries, so a prepared core records them as owned
+    storage instead of memory xmoe allocated itself.
+    """
 
     state_gate: torch.Tensor
     state_up: torch.Tensor
     intermediate_gate: torch.Tensor
     intermediate_up: torch.Tensor
+    locks: torch.Tensor
+    locks_alt: torch.Tensor
     multiprocessors: int
 
     @classmethod
@@ -53,7 +61,9 @@ class Exl3Workspace:
         groups = int(xmoe.exl3_moe_max_concurrency(index))
         state = [allocate((groups, TEMP_ROWS, hidden), dtype=torch.float16, device=device) for _ in range(2)]
         inner = [allocate((groups, TEMP_ROWS, intermediate), dtype=torch.float16, device=device) for _ in range(2)]
-        workspace = cls(*state, *inner, torch.cuda.get_device_properties(index).multi_processor_count)
+        locks = [allocate((int(xmoe.xmoe_lock_bytes()),), dtype=torch.uint8, device=device).zero_() for _ in range(2)]
+        xmoe.xmoe_set_locks(index, locks[0].data_ptr(), locks[1].data_ptr())
+        workspace = cls(*state, *inner, *locks, torch.cuda.get_device_properties(index).multi_processor_count)
         _WORKSPACES[index] = workspace
         return workspace
 

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Build the xmoe EXL3 MoE extension for this environment's PyTorch.
 
-The sources come unchanged from the DeepSeek V4.1 EXL3 overlay
-(recipe/kernels/xmoe). The build compiles SM120a SASS only and writes
+The sources come from the DeepSeek V4.1 EXL3 overlay (recipe/kernels/xmoe) with
+tools/xmoe-caller-locks.patch applied: xmoe_set_locks hands xmoe two caller-owned
+lock buffers, so preparation can place them in core storage instead of xmoe
+allocating them with cudaMalloc. The build compiles SM120a SASS only and writes
 <kernel-cache>/xmoe/xmoe.so, where hyperflare_recipes.components.exl3.kernels
 loads it.
 
@@ -13,8 +15,11 @@ import argparse
 import glob
 import os
 import shutil
+import subprocess
 import tempfile
 from pathlib import Path
+
+PATCH = Path(__file__).with_name("xmoe-caller-locks.patch")
 
 
 def main():
@@ -31,8 +36,9 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as scratch:
         source = Path(shutil.copytree(args.overlay / "recipe/kernels/xmoe", Path(scratch) / "xmoe"))
-        for path in source.rglob("*"):
+        for path in (source, *source.rglob("*")):
             path.chmod(0o755 if path.is_dir() else 0o644)
+        subprocess.run(["patch", "--quiet", "-p1", "-d", str(source), "-i", str(PATCH)], check=True)
         build = Path(scratch) / "build"
         build.mkdir()
         module = load(name="xmoe", sources=[str(source / "bindings.cpp"), str(source / "quant/exl3_moe.cu"),
