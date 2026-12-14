@@ -951,10 +951,11 @@ with one concurrent request. Not qualified: higher concurrency.
 
 ### EXL3 routed experts at TP2 on two RTX PRO 6000 boards
 
-Two local aliases prepare DeepSeek V4.1 Flash with EXL3 trellis routed backbone
+Three local aliases prepare DeepSeek V4.1 Flash with EXL3 trellis routed backbone
 experts for two 96 GB SM120 boards. Every other tensor keeps the official
 precision, and the Engram tables are always the official FP8 shards 47 and 48
-of `deepseek-ai/DeepSeek-V4.1-Flash-1017@1bae0e10`. The xmoe extension runs the
+of the release the experts come from: `deepseek-ai/DeepSeek-V4.1-Flash-1017@1bae0e10`
+or, for `deepseek-v4.1-flash-1214-exl3-mcg`, `deepseek-ai/DeepSeek-V4.1-Flash-1214@8108c1f4`. The xmoe extension runs the
 EXL3 experts. Build it once per kernel cache from the DeepSeek V4.1 EXL3 overlay
 (the flake's `dsv41-exl3-overlay` package). The build applies
 `tools/xmoe-caller-locks.patch`, so its lock buffers live in prepared storage:
@@ -996,6 +997,22 @@ EOF
 CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,1 .venv/bin/ignition export deepseek-v4.1-flash-exl3-mcg --gpus 0,1
 ```
 
+`deepseek-v4.1-flash-1214-exl3-mcg` prepares a pack encoded locally from
+`deepseek-ai/DeepSeek-V4.1-Flash-1214`. Every routed backbone expert is MCG K2,
+encoded with the weight-only method of `Chiytako/deepseek-v41-flash-2gpu@6570d15`
+(`quant/build/qrecipe/tools`): tail-biting Viterbi trellis search with an identity
+Hessian, seeded per tensor, followed by the row and column scale refit that is
+kept when it lowers the relative reconstruction error. The mean relative error is
+0.2616, ChiTako's figure for the uncalibrated 1017 K2 encoding. The pack
+directory holds the encoded expert shards 3 to 42, the official shards 1, 2 and
+43 to 48, the official config with `pack_meta.build_quantization_config(bits=2,
+codebook="mcg")` as its `quantization_config`, the tokenizer files, and an index
+built from the shard headers:
+
+```sh
+CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,1 .venv/bin/ignition export deepseek-v4.1-flash-1214-exl3-mcg --gpus 0,1
+```
+
 `deepseek-v4.1-flash-exl3` prepares cliecy's 3 bpw MUL1 pack and keeps the
 4,608 experts that `deepseek41_exl3/assets/plan-blend30-dh.json` lists in
 mapped host memory (57 GiB). `tools/dsv41_exl3_snapshot.py` builds its
@@ -1020,10 +1037,16 @@ Qualified on one RTX PRO 6000 Workstation and one Max-Q board, under a per-board
   boards and serves completions.
 - `qualify/dsv41_exl3_compare` measured a 204 tok/s single-stream decode median
   for it, against 112 tok/s for the `deepseek-v4.1-flash-exl3` core.
+- The `deepseek-v4.1-flash-1214-exl3-mcg` core loads at TP2 with 79.45 GiB per
+  board and 5.74 million KV tokens under a per-board `--memory-limit=84.3G`.
+  `qualify/dsv41_exl3_compare` measured a 198 tok/s single-stream decode median,
+  373 tok/s aggregate decode at four streams and 6,210 tok/s long-prompt prefill,
+  against 203, 342 and 5,030 tok/s for the `deepseek-v4.1-flash-exl3-mcg` core
+  under the same limit. It parsed 5 of 5 tool calls.
 
 Not qualified:
 
-- Neither pack is compared with the official weights.
+- No pack is compared with the official weights.
 - `deepseek-v4.1-flash-exl3` has no export with the caller-owned xmoe lock
   buffers.
 
